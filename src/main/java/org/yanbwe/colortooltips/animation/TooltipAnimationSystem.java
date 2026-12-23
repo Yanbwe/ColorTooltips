@@ -57,11 +57,19 @@ public class TooltipAnimationSystem {
     private static boolean needsAnimatorReset = false;
 
     /**
-     * 本帧是否重新观测到提示框（出现或切换）。
-     * 由 {@link #onLiveItemObserved(ItemStack)} / {@link #onTextOnlyTooltipObserved()} 置位，
-     * 由 {@link #onFrameWithoutLiveItem()} 消费，用于避免把"刚出现"误判为"已丢失"。
+     * 应用提示框的最后渲染时刻（{@link Util#getMillis()}）。
+     * <p>
+     * 由 {@link #onTooltipRendered()} 在每次实际接管渲染时刷新，并与帧起始时刻
+     * （{@link #onFrameStarted()}）比较：前者不早于后者即表示"本帧确实渲染过提示框"。
+     * <p>
+     * 之所以用时刻而不是布尔标志：一旦同一帧出现两个渲染目标（例如 Patchouli 手册
+     * 先渲染页面物品栈、再渲染按钮提示框），布尔标志会被提前消费，导致提示框
+     * 亮一帧就被判定为丢失。
      */
-    private static boolean appearanceObservedThisFrame = false;
+    private static long lastRenderedTooltipMs = Long.MIN_VALUE;
+
+    /** 当前帧的起始时刻，由 {@link #onFrameStarted()} 在每帧渲染收尾时刷新。 */
+    private static long currentFrameStartMs = Long.MIN_VALUE;
 
     static {
         ANIMATOR.reset();
@@ -123,7 +131,6 @@ public class TooltipAnimationSystem {
      */
     public static void onTextOnlyTooltipObserved() {
         long now = Util.getMillis();
-        appearanceObservedThisFrame = true;
 
         // 从隐藏状态首次显示纯文本提示框
         if (!isTextOnlyMode && activeStack.isEmpty()) {
@@ -151,7 +158,6 @@ public class TooltipAnimationSystem {
         }
 
         long now = Util.getMillis();
-        appearanceObservedThisFrame = true;
 
         boolean isFirstAppearance = activeStack.isEmpty();
         boolean itemChanged = !isFirstAppearance && !ItemStack.isSameItemSameTags(activeStack, stack);
@@ -174,11 +180,34 @@ public class TooltipAnimationSystem {
         lostCandidateStartTimeMs = 0L;
     }
 
+    /**
+     * 由渲染侧在每次实际接管渲染提示框时调用，标记"本帧确实有提示框在显示"。
+     * <p>
+     * 与 {@link #onLiveItemObserved(ItemStack)} 的区别：后者只在同帧首个提示框上调用，
+     * 用于驱动物品切换动画；本方法每次渲染都调用，只服务于"是否还活着"的判定。
+     * 二者必须分离 —— 否则一帧内多次渲染时，可见性判定会跟着首个目标走。
+     */
+    public static void onTooltipRendered() {
+        lastRenderedTooltipMs = Util.getMillis();
+    }
+
+    /**
+     * 帧起始标记，由 {@code ScreenEvent.Render.Post} 在每帧渲染收尾时调用。
+     * <p>
+     * 刷新 {@link #currentFrameStartMs} 后，{@link #onFrameWithoutLiveItem()} 即可
+     * 通过"最后渲染时刻 == 本帧起始时刻"判断本帧是否渲染过提示框，
+     * 且不受同帧内渲染先后顺序影响。
+     */
+    public static void onFrameStarted() {
+        currentFrameStartMs = Util.getMillis();
+    }
+
     public static void onFrameWithoutLiveItem() {
-        // 本帧已经重新观测到提示框（含界面刚切换后的首帧），不算"丢失"。
-        // 否则会跳过一次淡出延迟，直接把提示框判定为消失（表现为闪一下即消失）。
-        if (appearanceObservedThisFrame) {
-            appearanceObservedThisFrame = false;
+        // 本帧已经渲染过提示框就不算"丢失"（含界面刚切换后的首帧）。
+        // 帧界线在判定之后才推进，因此"最后渲染时刻不早于本帧起始时刻"即表示本帧有渲染；
+        // 用时刻比较而非单帧布尔标志：同帧多个渲染目标时标志会被提前消费，
+        // 导致提示框亮一帧即消失（Patchouli 手册即为此场景）。
+        if (lastRenderedTooltipMs >= currentFrameStartMs) {
             return;
         }
         if (TooltipLockManager.shouldPreventTooltipHide()) {
@@ -203,6 +232,8 @@ public class TooltipAnimationSystem {
 
         if (now - lostCandidateStartTimeMs >= fadeOutDelay) {
             TooltipLifecycleEventBus.publish(TooltipLifecycleEventType.LOST_CONFIRMED);
+            org.yanbwe.colortooltips.util.TooltipTrace.log("LOST_CONFIRMED activeStack="
+                    + activeStack.getItem() + " textOnly=" + isTextOnlyMode);
             activeStack = ItemStack.EMPTY;
             isTextOnlyMode = false;
             visibleRequested = false;
@@ -274,7 +305,8 @@ public class TooltipAnimationSystem {
         lastVisibleTimeMs = 0L;
         lostCandidateStartTimeMs = 0L;
         visibleRequested = false;
-        appearanceObservedThisFrame = false;
+        lastRenderedTooltipMs = Long.MIN_VALUE;
+        currentFrameStartMs = Long.MIN_VALUE;
         switchFlashStartTimeMs = -1L;
         fadeInStartTimeMs = -1L;
         colorAnimStartMs = -1L;
@@ -341,17 +373,6 @@ public class TooltipAnimationSystem {
         // 应用进行中的颜色动画（跨物品颜色过渡）
         state.colorArgb = applyColorAnimation(state.colorArgb);
         return state;
-    }
-
-    /**
-     * 把单例动画器的尺寸直接对齐到目标，用于无物品模型的文本提示框。
-     * <p>
-     * 文本提示框的尺寸严格由内容决定，而 {@link TooltipState} 中动画中的
-     * {@code width/height} 会被用作渲染裁剪框的边界；若沿用一个尺寸不同的
-     * 物品提示框的中间值，内容会被裁掉。物品提示框的尺寸缓动不受影响。
-     */
-    public static void snapSizeToTarget(int width, int height) {
-        ANIMATOR.snapSize(width, height);
     }
 
     // ══════════════════════════════════════════════════════════

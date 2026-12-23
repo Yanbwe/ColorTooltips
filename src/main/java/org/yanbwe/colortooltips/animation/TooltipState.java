@@ -26,23 +26,4 @@ public class TooltipState {
         state.transitionProgress = this.transitionProgress;
         return state;
     }
-
-    public int getRenderX() {
-        if (anchor == TooltipAnchor.RIGHT_TOP) {
-            return Math.round(anchorX - width + renderOffsetX);
-        }
-        return Math.round(anchorX + renderOffsetX);
-    }
-
-    public int getRenderY() {
-        return Math.round(anchorY + renderOffsetY);
-    }
-
-    public int getWidthInt() {
-        return Math.max(1, Math.round(width));
-    }
-
-    public int getHeightInt() {
-        return Math.max(1, Math.round(height));
-    }
 }

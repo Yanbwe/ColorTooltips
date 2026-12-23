@@ -27,6 +27,7 @@ import org.yanbwe.colortooltips.tooltip.ColorHeaderComponent;
 import org.yanbwe.colortooltips.tooltip.TooltipRenderPolicy;
 import org.yanbwe.colortooltips.util.ColorUtils;
 import org.yanbwe.colortooltips.util.TooltipRenderer;
+import org.yanbwe.colortooltips.util.TooltipTrace;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -156,8 +157,19 @@ public class TooltipEventHandler {
         if (!ConfigManager.getInstance().isEnabled()) {
             return;
         }
+        // 判定必须在推进帧界线之前：此处比较的是"本帧起始时刻"与"最后渲染时刻"，
+        // 相等即表示本帧确实渲染过提示框（同帧多个渲染目标也不会误判）。
         if (!renderedThisFrame) {
             TooltipAnimationSystem.onFrameWithoutLiveItem();
+        }
+        // 判定完成后才推进帧界线，供下一帧使用
+        TooltipAnimationSystem.onFrameStarted();
+        if (TooltipTrace.isEnabled()) {
+            TooltipTrace.frame();
+            TooltipTrace.log("post: renderedThisFrame=" + renderedThisFrame
+                    + " tooltipsThisFrame=" + tooltipsRenderedThisFrame
+                    + " alpha=" + TooltipAnimationSystem.getAlpha()
+                    + " visibleRequested=" + TooltipAnimationSystem.shouldRenderCachedTooltip());
         }
         // 支持纯文本tooltip的重播
         if (!renderedThisFrame
@@ -166,6 +178,7 @@ public class TooltipEventHandler {
                 && cachedFont != null
                 && cachedPositioner != null) {
             isReplayPhase = true;
+            TooltipTrace.log("  cached replay begins (alpha=" + TooltipAnimationSystem.getAlpha() + ")");
             renderCustomTooltip(
                     event.getGuiGraphics(),
                     cachedFont,
@@ -191,6 +204,12 @@ public class TooltipEventHandler {
     }
 
     public static boolean renderCustomTooltip(GuiGraphics graphics, Font font, List<ClientTooltipComponent> components, int x, int y, ClientTooltipPositioner positioner, ItemStack stack, boolean liveRender) {
+        // 追踪关闭时不构造字符串，避免热路径产生额外开销
+        if (TooltipTrace.isEnabled()) {
+            TooltipTrace.log("renderCustomTooltip in: live=" + liveRender + " replay=" + isReplayPhase
+                    + " stack=" + (stack == null ? "null" : stack.getItem()) + " components=" + components.size()
+                    + " mouse=(" + x + "," + y + ")");
+        }
         ConfigManager cm = ConfigManager.getInstance();
         if (!cm.isEnabled()) {
             return false;
@@ -198,16 +217,19 @@ public class TooltipEventHandler {
 
         // 让位名单命中：完全不接管，交给原版渲染（issue #16）
         if (cm.isTooltipBypassed(stack)) {
+            TooltipTrace.log("  -> return FALSE (bypassed)");
             return false;
         }
 
         if (components.isEmpty()) {
+            TooltipTrace.log("  -> return FALSE (no components)");
             return false;
         }
 
         boolean isVirtual = isVirtualItem(stack);
 
         if (isVirtual) {
+            TooltipTrace.log("  -> return FALSE (virtual item)");
             return false;
         }
 
@@ -217,6 +239,7 @@ public class TooltipEventHandler {
 
         // onlyTextTooltips.enabled=false 时不渲染纯文本提示框（让原版系统处理）
         if (isTextOnly && !cm.isOnlyTextTooltipsEnabled()) {
+            TooltipTrace.log("  -> return FALSE (text-only disabled)");
             return false;
         }
 
@@ -252,20 +275,29 @@ public class TooltipEventHandler {
             renderedThisFrame = true;
             tooltipsRenderedThisFrame++;
 
-            // 仅首个提示框更新共享生命周期状态，避免后续提示框污染
+            // 只要本帧渲染过提示框，就刷新"还活着"的时刻标记。
+            // 必须每次渲染都刷新：同帧内可能有多个渲染目标（如 Patchouli 手册先渲染
+            // 页面物品栈、后渲染按钮提示框），只记首个会让可见性判定跟着走错目标。
+            TooltipAnimationSystem.onTooltipRendered();
+            TooltipTrace.log("  live render #" + tooltipsRenderedThisFrame + " textOnly=" + isTextOnly
+                    + " hasValidItem=" + hasValidItem);
+
+            // 仅首个提示框更新共享生命周期状态与缓存，避免后续提示框污染：
+            // 共享 ANIMATOR 的位置/尺寸状态、以及 ScreenEvent.Render.Post 的缓存重播
+            // 都建立在"本帧第一个被渲染的提示框"之上。
             if (tooltipsRenderedThisFrame == 1) {
                 if (hasValidItem) {
                     TooltipAnimationSystem.onLiveItemObserved(stack);
                 } else {
                     TooltipAnimationSystem.onTextOnlyTooltipObserved();
                 }
-            }
 
-            // 处理空物品堆
-            cachedStack = (stack != null && !stack.isEmpty()) ? stack.copy() : ItemStack.EMPTY;
-            cachedComponents = new ArrayList<>(components);
-            cachedFont = font;
-            cachedPositioner = positioner;
+                // 处理空物品堆
+                cachedStack = (stack != null && !stack.isEmpty()) ? stack.copy() : ItemStack.EMPTY;
+                cachedComponents = new ArrayList<>(components);
+                cachedFont = font;
+                cachedPositioner = positioner;
+            }
         }
 
         int contentWidth = 0;
@@ -284,12 +316,6 @@ public class TooltipEventHandler {
         int innerPadding = 2;
         int targetWidth = contentWidth + borderSize * 2 + innerPadding * 2;
         int targetHeight = contentHeight + borderSize * 2 + innerPadding * 2 + heightAdjust;
-
-        // 文本提示框（无物品栈）没有物品模型，尺寸完全由内容决定；
-        // 若尺寸沿用上一个提示框的动画中间值，会被下方的 scissor 裁掉内容，表现为"闪一下就不显示"。
-        if (!hasValidItem) {
-            TooltipAnimationSystem.snapSizeToTarget(targetWidth, targetHeight);
-        }
 
         var targetPos = positioner.positionTooltip(graphics.guiWidth(), graphics.guiHeight(), x, y, targetWidth, targetHeight);
         boolean isLeft = targetPos.x() + targetWidth / 2 < x;
@@ -321,10 +347,17 @@ public class TooltipEventHandler {
             state = TooltipAnimationSystem.update(animationStack, target);
         }
 
-        int width = state.getWidthInt();
-        int height = state.getHeightInt();
-        int renderX = state.getRenderX();
-        int renderY = state.getRenderY();
+        // 所有提示框都以目标尺寸布局，动画器的宽高只作为整框的视觉尺寸。
+        float rawScaleX = state.width / (float) targetWidth;
+        float rawScaleY = state.height / (float) targetHeight;
+        float scaleX = Float.isFinite(rawScaleX) && rawScaleX > 0.0f ? rawScaleX : 1.0f;
+        float scaleY = Float.isFinite(rawScaleY) && rawScaleY > 0.0f ? rawScaleY : 1.0f;
+        float renderOriginX = state.anchorX + state.renderOffsetX;
+        float renderOriginY = state.anchorY + state.renderOffsetY;
+        int width = targetWidth;
+        int height = targetHeight;
+        int renderX = state.anchor == TooltipAnchor.RIGHT_TOP ? -targetWidth : 0;
+        int renderY = 0;
         int borderColor = state.colorArgb;
 
         // 背景颜色：优先使用解析后的 bgFillColors 第一个颜色作为单色回退
@@ -347,13 +380,23 @@ public class TooltipEventHandler {
         boolean crossfading = crossfadeProgress >= 0.0f;
 
         graphics.pose().pushPose();
-        graphics.pose().translate(0.0, 0.0, 400.0);
+        graphics.pose().translate(renderOriginX, renderOriginY, 400.0);
+        graphics.pose().scale(scaleX, scaleY, 1.0f);
 
         int innerX = renderX + borderSize + innerPadding;
         int innerY = renderY + borderSize + innerPadding;
 
-        // 开启裁剪以确保超出过渡大小的内容不显示,允许外扩 2 像素以保证 1px 的外边框能正常渲染
-        graphics.enableScissor(renderX - 2, renderY - 2, renderX + width + 2, renderY + height + 2);
+        // 裁剪框使用缩放后的屏幕矩形；内容与边框均按同一比例缩放。
+        float scaledWidth = targetWidth * scaleX;
+        float scaledHeight = targetHeight * scaleY;
+        float scaledLeft = renderOriginX - (state.anchor == TooltipAnchor.RIGHT_TOP ? scaledWidth : 0.0f);
+        float scaledTop = renderOriginY;
+        int borderMargin = (int) Math.ceil(2.0 * Math.max(scaleX, scaleY)) + 2;
+        graphics.enableScissor(
+                (int) Math.floor(scaledLeft) - borderMargin,
+                (int) Math.floor(scaledTop) - borderMargin,
+                (int) Math.ceil(scaledLeft + scaledWidth) + borderMargin,
+                (int) Math.ceil(scaledTop + scaledHeight) + borderMargin);
 
         if (crossfading) {
             // ── 跨样式 Crossfade 渲染：旧层淡出 + 新层淡入 ──
